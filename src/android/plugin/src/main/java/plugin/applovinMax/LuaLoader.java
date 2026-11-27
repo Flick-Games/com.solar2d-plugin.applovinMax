@@ -59,7 +59,7 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
     private static final String PLUGIN_NAME = "plugin.applovinMax";
     private static final String PLUGIN_SDK_VERSION = AppLovinSdk.VERSION;
     // games.flick fork: banner view is attached to the overlay at load time (see Load/Show)
-    private static final String PLUGIN_PATCH = "games.flick banner attach-at-load + show/hide events 2026-10-14";
+    private static final String PLUGIN_PATCH = "games.flick banner attach-at-load + show/hide events 2026-10-14, per-unit fullscreen + extraParameters 2026-11-27";
 
     private static final String EVENT_NAME = "adsRequest";
     private static final String PROVIDER_NAME = "applovinMax";
@@ -125,14 +125,22 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
     private static final String EVENT_PHASE_KEY = "phase";
     private static final String EVENT_DATA_KEY = "data";
     private static final String EVENT_TYPE_KEY = "type";
+    private static final String EVENT_AD_UNIT_ID_KEY = "adUnitId";
 
     // saved objects (apiKey, ad state, etc)
     final private static Map<String, Object> applovinObjects = new HashMap<>();
 
+    // Interstitial and rewarded ads are kept per MAX ad unit ID, not per ad type, so a
+    // waterfall can load several units of one format. With a single unit per format this
+    // behaves exactly as the old one-instance-per-type code did.
+    final private static Map<String, MaxInterstitialAd> interstitialAds = new java.util.concurrent.ConcurrentHashMap<>();
+    final private static Map<String, MaxRewardedAd> rewardedAds = new java.util.concurrent.ConcurrentHashMap<>();
+    final private static Map<String, CoronaAdStatus> fullscreenStatus = new java.util.concurrent.ConcurrentHashMap<>(); // ad unit ID -> state
+    final private static Map<String, String> fullscreenUnitType = new java.util.concurrent.ConcurrentHashMap<>();       // ad unit ID -> ad type
+    final private static Map<String, String> lastLoadedUnit = new java.util.concurrent.ConcurrentHashMap<>();           // ad type -> ad unit ID
+
     // ad dictionary keys
     private static final String USER_SDK_KEY = "userSdk";
-    private static final String USER_INTERSTITIAL_INSTANCE_KEY = "userInterstitial";
-    private static final String USER_REWARDEDVIDEO_INSTANCE_KEY = "userRewardedVideo";
     private static final String USER_BANNER_INSTANCE_KEY = "userBanner";
     private static final String Y_RATIO_KEY = "yRatio";
 
@@ -271,6 +279,15 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
         }
         applovinObjects.clear();
 
+        for (CoronaAdStatus adStatus : fullscreenStatus.values()) {
+            adStatus.dealloc();
+        }
+        fullscreenStatus.clear();
+        fullscreenUnitType.clear();
+        lastLoadedUnit.clear();
+        interstitialAds.clear();
+        rewardedAds.clear();
+
         CoronaLua.deleteRef(runtime.getLuaState(), coronaListener);
         coronaListener = CoronaLua.REFNIL;
 
@@ -333,6 +350,60 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
         }
         bannerAd.removeAllViews();
         bannerAd.destroy();
+    }
+
+    // Read a Lua table of string keys and string values (options.extraParameters) at the
+    // given stack index. A pair that is not string -> string is skipped with a warning
+    // rather than failing the whole call, so one bad entry cannot stop ads loading.
+    private Map<String, String> readStringPairs(LuaState L, int index, String optionName) {
+        Map<String, String> pairs = new LinkedHashMap<>();
+        for (L.pushNil(); L.next(index); L.pop(1)) {
+            if (L.type(-2) != LuaType.STRING || L.type(-1) != LuaType.STRING) {
+                logMsg(WARNING_MSG, optionName + ": skipping a pair that is not string = string ("
+                        + L.typeName(-2) + " = " + L.typeName(-1) + ")");
+                continue;
+            }
+            pairs.put(L.toString(-2), L.toString(-1));
+        }
+        return pairs;
+    }
+
+    // True when the status of an interstitial or rewarded ad unit holds an ad ready to show
+    private static boolean isFullscreenLoaded(CoronaAdStatus adStatus) {
+        return (adStatus != null) && (adStatus.ad != null) && adStatus.isLoaded;
+    }
+
+    // The interstitial or rewarded ad unit show()/isLoaded() should use: the named unit if it
+    // is loaded, otherwise the unit of that type that loaded most recently if it is still
+    // loaded, otherwise any loaded unit of that type. Null when nothing of that type is loaded.
+    private static String loadedUnitFor(String adType, String adUnitId) {
+        if (adUnitId != null) {
+            boolean sameType = adType.equals(fullscreenUnitType.get(adUnitId));
+            return (sameType && isFullscreenLoaded(fullscreenStatus.get(adUnitId))) ? adUnitId : null;
+        }
+
+        String last = lastLoadedUnit.get(adType);
+        if (last != null && isFullscreenLoaded(fullscreenStatus.get(last))) {
+            return last;
+        }
+
+        for (Map.Entry<String, String> entry : fullscreenUnitType.entrySet()) {
+            if (entry.getValue().equals(adType) && isFullscreenLoaded(fullscreenStatus.get(entry.getKey()))) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
+    // Build a fullscreen ad event carrying the ad unit ID it came from
+    private static Map<String, Object> fullscreenEvent(String phase, String adType, String adUnitId) {
+        Map<String, Object> coronaEvent = new HashMap<>();
+        coronaEvent.put(EVENT_PHASE_KEY, phase);
+        coronaEvent.put(EVENT_TYPE_KEY, adType);
+        if (adUnitId != null) {
+            coronaEvent.put(EVENT_AD_UNIT_ID_KEY, adUnitId);
+        }
+        return coronaEvent;
     }
 
     // return true if SDK is properly initialized
@@ -467,6 +538,7 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             boolean testMode = false;
             boolean startMuted = false;
             java.util.List<String> testDeviceIds = null;
+            Map<String, String> sdkExtraParameters = null;
 
             // get listener
             if (CoronaLua.isListener(L, 1, PROVIDER_NAME)) {
@@ -543,6 +615,15 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
                                 return 0;
                             }
                             break;
+                        case "extraParameters":
+                            // SDK-wide settings extras (e.g. disable_b2b_ad_unit_ids). A wrong type is
+                            // ignored with a warning so it can never stop the SDK initialising
+                            if (L.type(-1) == LuaType.TABLE) {
+                                sdkExtraParameters = readStringPairs(L, L.getTop(), "options.extraParameters");
+                            } else {
+                                logMsg(WARNING_MSG, "options.extraParameters (table) expected, got: " + L.typeName(-1) + ". Ignored");
+                            }
+                            break;
                         default:
                             logMsg(ERROR_MSG, "Invalid option '" + key + "'");
                             return 0;
@@ -559,6 +640,13 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             AppLovinSdkSettings sdkSettings = AppLovinSdk.getInstance( coronaContext ).getSettings();
             sdkSettings.setVerboseLogging(verboseLogging);
             sdkSettings.setMuted(startMuted);
+            if (sdkExtraParameters != null) {
+                // set before initialize(), so they are in place before the first ad load
+                for (Map.Entry<String, String> entry : sdkExtraParameters.entrySet()) {
+                    sdkSettings.setExtraParameter(entry.getKey(), entry.getValue());
+                    Log.i(CORONA_TAG, PLUGIN_NAME + " SDK extra parameter " + entry.getKey() + "=" + entry.getValue());
+                }
+            }
 
             AppLovinSdkInitializationConfiguration.Builder initConfigBuilder = AppLovinSdkInitializationConfiguration.builder( userSdkKey, coronaContext )
                     .setMediationProvider( AppLovinMediationProvider.MAX );
@@ -615,6 +703,7 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             String adType = null;
             String bannerSize = null;
             String adUnitId = null;
+            Map<String, String> adExtraParameters = null;
 
             // check args
             if (!L.isNoneOrNil(1)) {
@@ -655,6 +744,13 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
                             }
                         }else if (key.equals("iOSUnitId")) {
                             //padding to prevent error
+                        } else if (key.equals("extraParameters")) {
+                            // per-instance extras (e.g. disable_auto_retries), set before loadAd
+                            if (L.type(-1) == LuaType.TABLE) {
+                                adExtraParameters = readStringPairs(L, L.getTop(), "options.extraParameters");
+                            } else {
+                                logMsg(WARNING_MSG, "options.extraParameters (table) expected, got: " + L.typeName(-1) + ". Ignored");
+                            }
                         } else {
                             logMsg(ERROR_MSG, "Invalid option '" + key + "'");
                             return 0;
@@ -698,6 +794,7 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             final String fAdType = adType;
             final String fBannerSize = bannerSize;
             final String fAdUnitId = adUnitId;
+            final Map<String, String> fAdExtraParameters = adExtraParameters;
 
             if (coronaActivity != null) {
                 coronaActivity.runOnUiThread(new Runnable() {
@@ -705,23 +802,26 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
                     public void run() {
 
                         if (fRewarded) {
-                            String activeInstanceKey = USER_REWARDEDVIDEO_INSTANCE_KEY;
-                            MaxRewardedAd rewardedAd = (MaxRewardedAd) applovinObjects.get(activeInstanceKey);
-
-                            // initialize rewarded object
+                            // one instance per ad unit ID
+                            MaxRewardedAd rewardedAd = rewardedAds.get(fAdUnitId);
                             if (rewardedAd == null) {
                                 rewardedAd = MaxRewardedAd.getInstance(fAdUnitId, CoronaEnvironment.getCoronaActivity());
-                                applovinObjects.put(activeInstanceKey, rewardedAd);
+                                rewardedAds.put(fAdUnitId, rewardedAd);
                             }
 
                             // save extra ad status information not available in ad object
-                            CoronaAdStatus adStatus = (CoronaAdStatus) applovinObjects.get(TYPE_REWARDEDVIDEO);
+                            CoronaAdStatus adStatus = fullscreenStatus.get(fAdUnitId);
                             if (adStatus != null) { // remove old status
                                 adStatus.dealloc();
                             }
-                            adStatus = new CoronaAdStatus();
-                            applovinObjects.put(TYPE_REWARDEDVIDEO, adStatus);
+                            fullscreenStatus.put(fAdUnitId, new CoronaAdStatus());
+                            fullscreenUnitType.put(fAdUnitId, TYPE_REWARDEDVIDEO);
 
+                            if (fAdExtraParameters != null) {
+                                for (Map.Entry<String, String> entry : fAdExtraParameters.entrySet()) {
+                                    rewardedAd.setExtraParameter(entry.getKey(), entry.getValue());
+                                }
+                            }
                             rewardedAd.setListener(delReward);
                             rewardedAd.setRevenueListener(revReward);
                             rewardedAd.loadAd();
@@ -771,6 +871,11 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
                             if (useAdaptive) {
                                 bannerAd.setExtraParameter("adaptive_banner", "true");
                             }
+                            if (fAdExtraParameters != null) {
+                                for (Map.Entry<String, String> entry : fAdExtraParameters.entrySet()) {
+                                    bannerAd.setExtraParameter(entry.getKey(), entry.getValue());
+                                }
+                            }
                             bannerAd.setListener(delBanner);
                             bannerAd.setRevenueListener(revBanner);
 
@@ -799,24 +904,30 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
 
                             bannerAd.loadAd();
                         } else { // interstitial
-                            MaxInterstitialAd interstitialAd = (MaxInterstitialAd) applovinObjects.get(USER_INTERSTITIAL_INSTANCE_KEY);
-
-                            // initialize interstitial object
+                            // one instance per ad unit ID
+                            MaxInterstitialAd interstitialAd = interstitialAds.get(fAdUnitId);
                             if (interstitialAd == null) {
                                 interstitialAd = new MaxInterstitialAd(fAdUnitId, CoronaEnvironment.getCoronaActivity());
                                 interstitialAd.setListener(delInter);
                                 interstitialAd.setRevenueListener(revInter);
-                                applovinObjects.put(USER_INTERSTITIAL_INSTANCE_KEY, interstitialAd);
+                                interstitialAds.put(fAdUnitId, interstitialAd);
                             }
-                            interstitialAd.loadAd();
-                            // save extra ad status information not available in ad object
-                            CoronaAdStatus adStatus = (CoronaAdStatus) applovinObjects.get(TYPE_INTERSTITIAL);
+
+                            // save extra ad status information not available in ad object.
+                            // Set before loadAd so a fast callback always finds it
+                            CoronaAdStatus adStatus = fullscreenStatus.get(fAdUnitId);
                             if (adStatus != null) { // remove old status
                                 adStatus.dealloc();
                             }
-                            adStatus = new CoronaAdStatus();
-                            applovinObjects.put(TYPE_INTERSTITIAL, adStatus);
+                            fullscreenStatus.put(fAdUnitId, new CoronaAdStatus());
+                            fullscreenUnitType.put(fAdUnitId, TYPE_INTERSTITIAL);
 
+                            if (fAdExtraParameters != null) {
+                                for (Map.Entry<String, String> entry : fAdExtraParameters.entrySet()) {
+                                    interstitialAd.setExtraParameter(entry.getKey(), entry.getValue());
+                                }
+                            }
+                            interstitialAd.loadAd();
                         }
 
 
@@ -828,7 +939,9 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
         }
     }
 
-    // [Lua] applovinMax.isLoaded( adType )
+    // [Lua] applovinMax.isLoaded( adType [, { adUnitId = "..." }] )
+    // For interstitial and rewarded: with adUnitId, whether that unit is loaded; without,
+    // whether any unit of that type is loaded.
     private class IsLoaded implements NamedJavaFunction {
         @Override
         public String getName() {
@@ -837,7 +950,7 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
 
         @Override
         public int invoke(LuaState L) {
-            functionSignature = "applovinMax.isLoaded( adType )";
+            functionSignature = "applovinMax.isLoaded( adType [, options] )";
 
             if (!isSDKInitialized()) {
                 return 0;
@@ -846,14 +959,32 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             // check number of arguments
             // need to accept 0 args for backwards compatibility
             int nargs = L.getTop();
-            if (nargs > 1) {
-                logMsg(ERROR_MSG, "Expected 1 argument, got " + nargs);
+            if (nargs > 2) {
+                logMsg(ERROR_MSG, "Expected 1 or 2 arguments, got " + nargs);
                 return 0;
             }
 
             boolean rewarded = false;
             boolean legacyAPI = true;
             String adType = null;
+            String adUnitId = null;
+
+            // optional options table
+            if (!L.isNoneOrNil(2)) {
+                if (L.type(2) != LuaType.TABLE) {
+                    logMsg(ERROR_MSG, "options (table) expected, got " + L.typeName(2));
+                    return 0;
+                }
+                L.getField(2, "adUnitId");
+                if (L.type(-1) == LuaType.STRING) {
+                    adUnitId = L.toString(-1);
+                } else if (!L.isNoneOrNil(-1)) {
+                    logMsg(ERROR_MSG, "options.adUnitId (string) expected, got: " + L.typeName(-1));
+                    L.pop(1);
+                    return 0;
+                }
+                L.pop(1);
+            }
 
             // check options
             if (!L.isNoneOrNil(1)) {
@@ -876,14 +1007,16 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
                 }
             }
 
-            CoronaAdStatus adStatus;
-
             if (legacyAPI) {
-                adStatus = (CoronaAdStatus) applovinObjects.get(rewarded ? TYPE_REWARDEDVIDEO : TYPE_INTERSTITIAL);
-            } else {
-                adStatus = (CoronaAdStatus) applovinObjects.get(adType);
+                adType = rewarded ? TYPE_REWARDEDVIDEO : TYPE_INTERSTITIAL;
             }
 
+            if (!adType.equals(TYPE_BANNER)) {
+                L.pushBoolean(loadedUnitFor(adType, adUnitId) != null);
+                return 1;
+            }
+
+            CoronaAdStatus adStatus = (CoronaAdStatus) applovinObjects.get(TYPE_BANNER);
             boolean isAdLoaded = (adStatus != null) && (adStatus.ad != null) && (adStatus.isLoaded || adStatus.bannerIsVisible);
             L.pushBoolean(isAdLoaded);
 
@@ -996,6 +1129,7 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             boolean legacyAPI = true;
             String placement = null;
             String adType = null;
+            String adUnitId = null; // interstitial/rewarded: which loaded unit to show (default: see loadedUnitFor)
             String yAlign = null;
             double yOffset = 0;
             boolean useSafeArea = true;
@@ -1049,6 +1183,13 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
                                 logMsg(ERROR_MSG, "options.safeArea (boolean) expected, got: " + L.typeName(-1));
                                 return 0;
                             }
+                        } else if (key.equals("adUnitId")) {
+                            if (L.type(-1) == LuaType.STRING) {
+                                adUnitId = L.toString(-1);
+                            } else {
+                                logMsg(ERROR_MSG, "options.adUnitId (string) expected, got: " + L.typeName(-1));
+                                return 0;
+                            }
                         } else {
                             logMsg(ERROR_MSG, "Invalid option '" + key + "'");
                             return 0;
@@ -1088,25 +1229,24 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             final String fYAlign = yAlign;
             final double fYOffset = yOffset;
             final boolean fUseSafeArea = useSafeArea;
+            final String fAdUnitId = adUnitId;
 
             if (coronaActivity != null) {
                 Runnable runnableActivity = new Runnable() {
                     public void run() {
                         if (fRewarded) {
-                            CoronaAdStatus adStatus = (CoronaAdStatus) applovinObjects.get(TYPE_REWARDEDVIDEO);
-                            if ((adStatus == null) || (adStatus.ad == null) || !adStatus.isLoaded) {
-                                logMsg(ERROR_MSG, "Rewarded video not loaded");
+                            String unitId = loadedUnitFor(TYPE_REWARDEDVIDEO, fAdUnitId);
+                            MaxRewardedAd rewardedAd = (unitId != null) ? rewardedAds.get(unitId) : null;
+                            if (rewardedAd == null) {
+                                logMsg(ERROR_MSG, "Rewarded video not loaded" + ((fAdUnitId != null) ? " (" + fAdUnitId + ")" : ""));
                                 return;
                             }
 
-                            MaxRewardedAd rewardedAd = (MaxRewardedAd) applovinObjects.get(USER_REWARDEDVIDEO_INSTANCE_KEY);
                             rewardedAd.setListener(delReward);
                             rewardedAd.setRevenueListener(revReward);
 
-                            Map<String, Object> coronaEvent = new HashMap<>();
-                            coronaEvent.put(EVENT_PHASE_KEY, PHASE_DISPLAYED);
-                            coronaEvent.put(EVENT_TYPE_KEY, fAdType);
-                            dispatchLuaEvent(coronaEvent);
+                            // legacy: Lua has always had "displayed" here, before showAd
+                            dispatchLuaEvent(fullscreenEvent(PHASE_DISPLAYED, TYPE_REWARDEDVIDEO, unitId));
                             if (fPlacement != null) {
                                 rewardedAd.showAd(fPlacement);
 
@@ -1223,13 +1363,13 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
                                 bannerAd.bringToFront();
                                 adStatus.bannerIsVisible = true;
                             } else { // interstitial
-                                CoronaAdStatus adStatus = (CoronaAdStatus) applovinObjects.get(TYPE_INTERSTITIAL);
-                                if ((adStatus == null) || (adStatus.ad == null) || !adStatus.isLoaded) {
-                                    logMsg(ERROR_MSG, "Interstitial not loaded");
+                                String unitId = loadedUnitFor(TYPE_INTERSTITIAL, fAdUnitId);
+                                MaxInterstitialAd interstitialAd = (unitId != null) ? interstitialAds.get(unitId) : null;
+                                if (interstitialAd == null) {
+                                    logMsg(ERROR_MSG, "Interstitial not loaded" + ((fAdUnitId != null) ? " (" + fAdUnitId + ")" : ""));
                                     return;
                                 }
 
-                                MaxInterstitialAd interstitialAd = (MaxInterstitialAd) applovinObjects.get(USER_INTERSTITIAL_INSTANCE_KEY);
                                 interstitialAd.setListener(delInter);
                                 interstitialAd.setRevenueListener(revInter);
 
@@ -1447,104 +1587,33 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
     // delegate implementation
     // ----------------------------------------------------------------------------
 
-    class MaxActivityInter implements MaxAdListener
+    // Interstitial and rewarded share this: each callback finds the state of the ad unit it
+    // came from and puts that unit's ID on the Lua event (adUnitId)
+    class MaxActivityFullscreen implements MaxAdListener
     {
-        //region MAX Ad Listener
-        String adType = TYPE_INTERSTITIAL;
+        final String adType;
 
+        MaxActivityFullscreen(String adType) {
+            this.adType = adType;
+        }
 
         @Override
         public void onAdLoaded(final MaxAd ad)
         {
-            CoronaAdStatus adStatus = (CoronaAdStatus) applovinObjects.get(adType);
-
-            if (adStatus != null) {
-                adStatus.ad = ad;
-                adStatus.isLoaded = true;
-
-                // send Corona Lua event
-                Map<String, Object> coronaEvent = new HashMap<>();
-                coronaEvent.put(EVENT_PHASE_KEY, PHASE_LOADED);
-                coronaEvent.put(EVENT_TYPE_KEY, adType);
-                dispatchLuaEvent(coronaEvent);
+            String unitId = ad.getAdUnitId();
+            CoronaAdStatus adStatus = fullscreenStatus.get(unitId);
+            if (adStatus == null) {
+                return;
             }
-        }
 
+            adStatus.ad = ad;
+            adStatus.isLoaded = true;
+            lastLoadedUnit.put(adType, unitId);
 
+            dispatchLuaEvent(fullscreenEvent(PHASE_LOADED, adType, unitId));
 
-        @Override
-        public void onAdDisplayed(final MaxAd ad) {
-            CoronaAdStatus adStatus = (CoronaAdStatus) applovinObjects.get(adType);
-
-            if (adStatus != null) {
-                adStatus.isLoaded = false;
-
-                // send Corona Lua event
-                Map<String, Object> coronaEvent = new HashMap<>();
-                coronaEvent.put(EVENT_PHASE_KEY, PHASE_DISPLAYED);
-                coronaEvent.put(EVENT_TYPE_KEY, adType);
-                dispatchLuaEvent(coronaEvent);
-            }
-        }
-
-        @Override
-        public void onAdClicked(final MaxAd ad) {
-            // send Corona Lua event
-            Map<String, Object> coronaEvent = new HashMap<>();
-            coronaEvent.put(EVENT_PHASE_KEY, PHASE_CLICKED);
-            coronaEvent.put(EVENT_TYPE_KEY, adType);
-            dispatchLuaEvent(coronaEvent);
-        }
-
-        @Override
-        public void onAdLoadFailed(final String adUnitId, final MaxError error) {
-            Map<String, Object> coronaEvent = new HashMap<>();
-            coronaEvent.put(EVENT_PHASE_KEY, PHASE_FAILED);
-            coronaEvent.put(CoronaLuaEvent.ISERROR_KEY, true);
-            coronaEvent.put(EVENT_TYPE_KEY, adType);
-            coronaEvent.put(CoronaLuaEvent.RESPONSE_KEY, error.getMessage());
-            dispatchLuaEvent(coronaEvent);
-        }
-
-        @Override
-        public void onAdDisplayFailed(final MaxAd ad, final MaxError error) {
-            Map<String, Object> coronaEvent = new HashMap<>();
-            coronaEvent.put(EVENT_PHASE_KEY, PHASE_FAILED);
-            coronaEvent.put(CoronaLuaEvent.ISERROR_KEY, true);
-            coronaEvent.put(EVENT_TYPE_KEY, adType);
-            coronaEvent.put(CoronaLuaEvent.RESPONSE_KEY, error.getMessage());
-            dispatchLuaEvent(coronaEvent);
-        }
-
-        @Override
-        public void onAdHidden(final MaxAd ad)
-        {
-            Map<String, Object> coronaEvent = new HashMap<>();
-            coronaEvent.put(EVENT_PHASE_KEY, PHASE_CLOSED);
-            coronaEvent.put(EVENT_TYPE_KEY, adType);
-            dispatchLuaEvent(coronaEvent);
-        }
-    }
-    class MaxActivityReward implements MaxRewardedAdListener
-    {
-        //region MAX Ad Listener
-        String adType = TYPE_REWARDEDVIDEO;
-        @Override
-        public void onAdLoaded(final MaxAd ad)
-        {
-            CoronaAdStatus adStatus = (CoronaAdStatus) applovinObjects.get(adType);
-
-            if (adStatus != null) {
-                adStatus.ad = ad;
-                adStatus.isLoaded = true;
-
-                // send Corona Lua event
-                Map<String, Object> coronaEvent = new HashMap<>();
-                coronaEvent.put(EVENT_PHASE_KEY, PHASE_LOADED);
-                coronaEvent.put(EVENT_TYPE_KEY, adType);
-                dispatchLuaEvent(coronaEvent);
-
-                // increment saved ad count
+            // increment saved ad count (rewarded only, as before)
+            if (adType.equals(TYPE_REWARDEDVIDEO)) {
                 CoronaActivity coronaActivity = CoronaEnvironment.getCoronaActivity();
                 if (coronaActivity != null) {
                     SharedPreferences sharedPref = coronaActivity.getPreferences(Context.MODE_PRIVATE);
@@ -1556,48 +1625,35 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             }
         }
 
-
-
-
         @Override
         public void onAdDisplayed(final MaxAd ad) {
-            CoronaAdStatus adStatus = (CoronaAdStatus) applovinObjects.get(adType);
-
-            if (adStatus != null) {
-                adStatus.isLoaded = false;
-
-                // send Corona Lua event
-                Map<String, Object> coronaEvent = new HashMap<>();
-                coronaEvent.put(EVENT_PHASE_KEY, PHASE_DISPLAYED);
-                coronaEvent.put(EVENT_TYPE_KEY, adType);
-                dispatchLuaEvent(coronaEvent);
+            String unitId = ad.getAdUnitId();
+            CoronaAdStatus adStatus = fullscreenStatus.get(unitId);
+            if (adStatus == null) {
+                return;
             }
+
+            adStatus.isLoaded = false;
+            dispatchLuaEvent(fullscreenEvent(PHASE_DISPLAYED, adType, unitId));
         }
 
         @Override
         public void onAdClicked(final MaxAd ad) {
-            Map<String, Object> coronaEvent = new HashMap<>();
-            coronaEvent.put(EVENT_PHASE_KEY, PHASE_CLICKED);
-            coronaEvent.put(EVENT_TYPE_KEY, adType);
-            dispatchLuaEvent(coronaEvent);
+            dispatchLuaEvent(fullscreenEvent(PHASE_CLICKED, adType, ad.getAdUnitId()));
         }
 
         @Override
         public void onAdLoadFailed(final String adUnitId, final MaxError error) {
-            Map<String, Object> coronaEvent = new HashMap<>();
-            coronaEvent.put(EVENT_PHASE_KEY, PHASE_FAILED);
+            Map<String, Object> coronaEvent = fullscreenEvent(PHASE_FAILED, adType, adUnitId);
             coronaEvent.put(CoronaLuaEvent.ISERROR_KEY, true);
-            coronaEvent.put(EVENT_TYPE_KEY, adType);
             coronaEvent.put(CoronaLuaEvent.RESPONSE_KEY, error.getMessage());
             dispatchLuaEvent(coronaEvent);
         }
 
         @Override
-        public void onAdDisplayFailed(MaxAd ad, MaxError error) {
-            Map<String, Object> coronaEvent = new HashMap<>();
-            coronaEvent.put(EVENT_PHASE_KEY, PHASE_FAILED);
+        public void onAdDisplayFailed(final MaxAd ad, final MaxError error) {
+            Map<String, Object> coronaEvent = fullscreenEvent(PHASE_FAILED, adType, ad.getAdUnitId());
             coronaEvent.put(CoronaLuaEvent.ISERROR_KEY, true);
-            coronaEvent.put(EVENT_TYPE_KEY, adType);
             coronaEvent.put(CoronaLuaEvent.RESPONSE_KEY, error.getMessage());
             dispatchLuaEvent(coronaEvent);
         }
@@ -1605,20 +1661,27 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
         @Override
         public void onAdHidden(final MaxAd ad)
         {
-            Map<String, Object> coronaEvent = new HashMap<>();
-            coronaEvent.put(EVENT_PHASE_KEY, PHASE_CLOSED);
-            coronaEvent.put(EVENT_TYPE_KEY, adType);
-            dispatchLuaEvent(coronaEvent);
+            dispatchLuaEvent(fullscreenEvent(PHASE_CLOSED, adType, ad.getAdUnitId()));
+        }
+    }
+
+    class MaxActivityInter extends MaxActivityFullscreen
+    {
+        MaxActivityInter() {
+            super(TYPE_INTERSTITIAL);
+        }
+    }
+
+    class MaxActivityReward extends MaxActivityFullscreen implements MaxRewardedAdListener
+    {
+        MaxActivityReward() {
+            super(TYPE_REWARDEDVIDEO);
         }
 
         @Override
         public void onUserRewarded(final MaxAd ad, final MaxReward reward)
         {
-
-            Map<String, Object> coronaEvent = new HashMap<>();
-            coronaEvent.put(EVENT_PHASE_KEY, PHASE_RECEIVED_REWARD);
-            coronaEvent.put(EVENT_TYPE_KEY, adType);
-            dispatchLuaEvent(coronaEvent);
+            dispatchLuaEvent(fullscreenEvent(PHASE_RECEIVED_REWARD, adType, ad.getAdUnitId()));
         }
     }
     class MaxActivityBanner implements MaxAdViewAdListener
@@ -1745,6 +1808,7 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             coronaEvent.put(EVENT_REVENUE_AD_SOURCE_KEY, ad.getNetworkName());
             coronaEvent.put(EVENT_REVENUE_AD_FORMAT_KEY, adType);
             coronaEvent.put(EVENT_REVENUE_AD_UNIT_NAME_KEY, ad.getAdUnitId());
+            coronaEvent.put(EVENT_AD_UNIT_ID_KEY, ad.getAdUnitId());
             coronaEvent.put(EVENT_REVENUE_AD_PLACEMENT_NAME_KEY, ad.getPlacement());
             coronaEvent.put(EVENT_REVENUE_AD_IMPRESSION_ID_KEY, ad.getNetworkPlacement());
             coronaEvent.put(EVENT_REVENUE_AD_COUNTRY_CODE_KEY, countryCode);
@@ -1777,6 +1841,7 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             coronaEvent.put(EVENT_REVENUE_AD_SOURCE_KEY, ad.getNetworkName());
             coronaEvent.put(EVENT_REVENUE_AD_FORMAT_KEY, adType);
             coronaEvent.put(EVENT_REVENUE_AD_UNIT_NAME_KEY, ad.getAdUnitId());
+            coronaEvent.put(EVENT_AD_UNIT_ID_KEY, ad.getAdUnitId());
             coronaEvent.put(EVENT_REVENUE_AD_PLACEMENT_NAME_KEY, ad.getPlacement());
             coronaEvent.put(EVENT_REVENUE_AD_IMPRESSION_ID_KEY, ad.getNetworkPlacement());
             coronaEvent.put(EVENT_REVENUE_AD_COUNTRY_CODE_KEY, countryCode);
@@ -1809,6 +1874,7 @@ public class LuaLoader implements JavaFunction, CoronaRuntimeListener {
             coronaEvent.put(EVENT_REVENUE_AD_SOURCE_KEY, ad.getNetworkName());
             coronaEvent.put(EVENT_REVENUE_AD_FORMAT_KEY, adType);
             coronaEvent.put(EVENT_REVENUE_AD_UNIT_NAME_KEY, ad.getAdUnitId());
+            coronaEvent.put(EVENT_AD_UNIT_ID_KEY, ad.getAdUnitId());
             coronaEvent.put(EVENT_REVENUE_AD_PLACEMENT_NAME_KEY, ad.getPlacement());
             coronaEvent.put(EVENT_REVENUE_AD_IMPRESSION_ID_KEY, ad.getNetworkPlacement());
             coronaEvent.put(EVENT_REVENUE_AD_COUNTRY_CODE_KEY, countryCode);
