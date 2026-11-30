@@ -31,6 +31,7 @@
 #define PLUGIN_NAME        "plugin.applovinMax"
 #define PLUGIN_VERSION     "1.4.1"
 #define PLUGIN_SDK_VERSION [ALSdk version]
+#define PLUGIN_PATCH       "games.flick per-unit fullscreen + extraParameters, no plugin reloads 2026-11-30"
 
 static const char EVENT_NAME[]    = "adsRequest";
 static const char PROVIDER_NAME[] = "applovinMax";
@@ -97,12 +98,20 @@ static const char CORONA_EVENT_DATA_KEY[] = "data";
 // saved objects (apiKey, ad state, etc)
 static NSMutableDictionary *applovinObjects;
 
-//
-static int retryAttempt;
+// interstitial and rewarded: one instance and one status per ad unit ID, so several units of
+// one format can be loaded in turn (the app's tiered waterfall). With a single unit per format
+// this behaves exactly like the old one-instance-per-format code. The plugin never reloads an
+// ad by itself: the app owns every load
+static NSMutableDictionary *interstitialAds;   // ad unit ID -> MAInterstitialAd
+static NSMutableDictionary *rewardedAds;       // ad unit ID -> MARewardedAd
+static NSMutableDictionary *fullscreenStatus;  // ad unit ID -> CoronaApplovinAdStatus
+static NSMutableDictionary *lastLoadedUnit;    // ad type -> ad unit ID most recently loaded
+
+// event key carrying the ad unit ID on interstitial and rewarded events
+static const char EVENT_AD_UNIT_ID_KEY[] = "adUnitId";
+
 // ad dictionary keys
 static NSString * const USER_SDK_KEY                      = @"userSdk";
-static NSString * const USER_INTERSTITIAL_INSTANCE_KEY    = @"userInterstitial";
-static NSString * const USER_REWARDEDVIDEO_INSTANCE_KEY   = @"userRewardedVideo";
 static NSString * const USER_BANNER_INSTANCE_KEY          = @"userBanner";
 static NSString * const USER_BANNER_CONTAINER_KEY         = @"userBannerContainer";
 static NSString * const Y_RATIO_KEY                       = @"yRatio";    // used to calculate Corona -> UIKit coordinate ratio
@@ -142,6 +151,7 @@ static const char EVENT_REVENUE_AD_REV_PRECISION_KEY[] = "revenuePrecision";
 
 - (instancetype)initWithAdType:(NSString *)adType;
 - (void)dispatchLuaEvent:(NSDictionary *)dict;
+- (void)dispatchLuaEvent:(NSDictionary *)dict adUnitId:(NSString *)adUnitId;
 
 @end
 
@@ -180,6 +190,9 @@ class ApplovinLibrary
   private: // internal helper functions
     static void logMsg(lua_State *L, NSString *msgType,  NSString *errorMsg);
     static bool isSDKInitialized(lua_State *L);
+    static NSDictionary *readStringPairs(lua_State *L, int index, NSString *optionName);
+    static id fullscreenAdFor(const char *adType, NSString *adUnitId);
+    static NSString *loadedUnitFor(const char *adType, NSString *adUnitId);
     
   private:
     NSString *functionSignature;                                  // used in logMsg to identify function
@@ -225,8 +238,69 @@ ApplovinLibrary::isSDKInitialized(lua_State *L)
     logMsg(L, ERROR_MSG, @"applovin.init() must be called before calling other API methods");
     return false;
   }
-  
+
   return true;
+}
+
+// Read a Lua table of string keys and string values (options.extraParameters) at the given
+// stack index. A pair that is not string = string is skipped with a warning, so a bad entry
+// can never stop the SDK initialising or an ad loading
+NSDictionary *
+ApplovinLibrary::readStringPairs(lua_State *L, int index, NSString *optionName)
+{
+  NSMutableDictionary *pairs = [NSMutableDictionary dictionary];
+  int tableIndex = (index < 0) ? (lua_gettop(L) + index + 1) : index;
+
+  for (lua_pushnil(L); lua_next(L, tableIndex) != 0; lua_pop(L, 1)) {
+    // lua_type, not lua_isstring: lua_isstring is true for numbers too
+    if (lua_type(L, -2) != LUA_TSTRING || lua_type(L, -1) != LUA_TSTRING) {
+      logMsg(L, WARNING_MSG, MsgFormat(@"%@: skipping a pair that is not string = string (%s = %s)", optionName, luaL_typename(L, -2), luaL_typename(L, -1)));
+      continue;
+    }
+    pairs[@(lua_tostring(L, -2))] = @(lua_tostring(L, -1));
+  }
+
+  return pairs;
+}
+
+// The interstitial or rewarded instance for an ad unit ID, or nil if that unit was never loaded
+id
+ApplovinLibrary::fullscreenAdFor(const char *adType, NSString *adUnitId)
+{
+  if (adUnitId == nil) {
+    return nil;
+  }
+  if (UTF8IsEqual(adType, TYPE_REWARDEDVIDEO)) {
+    return rewardedAds[adUnitId];
+  }
+  return interstitialAds[adUnitId];
+}
+
+// Which ad unit of an interstitial/rewarded type to show or report as loaded: the named unit
+// if it is ready; otherwise the most recently loaded unit if it is still ready; otherwise any
+// ready unit of that type. nil when none is ready
+NSString *
+ApplovinLibrary::loadedUnitFor(const char *adType, NSString *adUnitId)
+{
+  NSDictionary *ads = UTF8IsEqual(adType, TYPE_REWARDEDVIDEO) ? rewardedAds : interstitialAds;
+
+  if (adUnitId != nil) {
+    id ad = ads[adUnitId];
+    return (ad != nil && [ad isReady]) ? adUnitId : nil;
+  }
+
+  NSString *last = lastLoadedUnit[@(adType)];
+  if (last != nil && [ads[last] isReady]) {
+    return last;
+  }
+
+  for (NSString *unit in ads) {
+    if ([ads[unit] isReady]) {
+      return unit;
+    }
+  }
+
+  return nil;
 }
 
 // ----------------------------------------------------------------------------
@@ -257,6 +331,10 @@ ApplovinLibrary::Initialize(void *platformContext)
     applovinBannerDelegate.coronaRuntime = runtime;
     
     applovinObjects = [NSMutableDictionary new];
+    interstitialAds = [NSMutableDictionary new];
+    rewardedAds = [NSMutableDictionary new];
+    fullscreenStatus = [NSMutableDictionary new];
+    lastLoadedUnit = [NSMutableDictionary new];
   }
   
   return shouldInit;
@@ -312,16 +390,21 @@ ApplovinLibrary::Finalizer(lua_State *L)
   Self *library = (Self *)CoronaLuaToUserdata(L, 1);
   
   // clean up
-    MAInterstitialAd *interstitial = nil;
-  interstitial = applovinObjects[USER_INTERSTITIAL_INSTANCE_KEY];
-  interstitial.delegate = nil;
-  interstitial.revenueDelegate = nil;
-  
-  MARewardedAd *rewardedAd = nil;
-  rewardedAd = applovinObjects[USER_REWARDEDVIDEO_INSTANCE_KEY];
-  rewardedAd.delegate = nil;
-  rewardedAd.revenueDelegate = nil;
-  
+  for (NSString *unit in interstitialAds) {
+    MAInterstitialAd *interstitial = interstitialAds[unit];
+    interstitial.delegate = nil;
+    interstitial.revenueDelegate = nil;
+  }
+  for (NSString *unit in rewardedAds) {
+    MARewardedAd *rewardedAd = rewardedAds[unit];
+    rewardedAd.delegate = nil;
+    rewardedAd.revenueDelegate = nil;
+  }
+  [interstitialAds removeAllObjects];
+  [rewardedAds removeAllObjects];
+  [fullscreenStatus removeAllObjects];
+  [lastLoadedUnit removeAllObjects];
+
   UIView *bannerContainer = applovinObjects[USER_BANNER_CONTAINER_KEY];
   [bannerContainer removeFromSuperview];
 
@@ -385,6 +468,7 @@ ApplovinLibrary::init(lua_State *L)
     NSString* mediationProvider = @"max";
     NSString *sdkKey = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"AppLovinSdkKey"];
   NSMutableArray *testDeviceIds = [NSMutableArray array];
+  NSDictionary *sdkExtraParameters = nil;
   bool verboseLogging = false;
 //  bool testMode = false;
   bool startMuted = false;
@@ -484,6 +568,16 @@ ApplovinLibrary::init(lua_State *L)
             return 0;
           }
         }
+      else if (UTF8IsEqual(key, "extraParameters")) {
+        // SDK-wide extra parameters (e.g. disable_b2b_ad_unit_ids), set before initialising.
+        // A wrong type is ignored with a warning so it can never stop the SDK initialising
+        if (lua_type(L, -1) == LUA_TTABLE) {
+          sdkExtraParameters = readStringPairs(L, -1, @"options.extraParameters");
+        }
+        else {
+          logMsg(L, WARNING_MSG, MsgFormat(@"options.extraParameters (table) expected, got: %s. Ignored", luaL_typename(L, -1)));
+        }
+      }
       else {
         logMsg(L, ERROR_MSG, MsgFormat(@"Invalid option '%s'", key));
         return 0;
@@ -501,6 +595,12 @@ ApplovinLibrary::init(lua_State *L)
     //  settings.autoPreloadAdTypes = @"NONE";
     [ALSdk shared].settings.verboseLoggingEnabled = verboseLogging;
     [ALSdk shared].settings.muted = startMuted;
+
+    NSLog(@"%s %s (%s)", PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_PATCH);
+    for (NSString *extraKey in sdkExtraParameters) {
+      [[ALSdk shared].settings setExtraParameterForKey:extraKey value:sdkExtraParameters[extraKey]];
+      NSLog(@"%s SDK extra parameter %@=%@", PLUGIN_NAME, extraKey, sdkExtraParameters[extraKey]);
+    }
 
     ALSdkInitializationConfiguration *initConfig = [ALSdkInitializationConfiguration configurationWithSdkKey: sdkKey builderBlock:^(ALSdkInitializationConfigurationBuilder *builder) {
 
@@ -552,6 +652,7 @@ ApplovinLibrary::load(lua_State *L)
     NSString * unitId = NULL;
   const char *adType = NULL;
   const char *bannerSize = NULL;
+  NSDictionary *adExtraParameters = nil; // set on the ad instance before loadAd
   
   // check args
   if (! lua_isnoneornil(L, 1)) {
@@ -602,6 +703,15 @@ ApplovinLibrary::load(lua_State *L)
         }
         else if (UTF8IsEqual(key, "androidUnitId")){
             //padding to prevent error
+        }
+        else if (UTF8IsEqual(key, "extraParameters")) {
+          // per-instance extra parameters (e.g. disable_auto_retries); a wrong type is ignored
+          if (lua_type(L, -1) == LUA_TTABLE) {
+            adExtraParameters = readStringPairs(L, -1, @"options.extraParameters");
+          }
+          else {
+            logMsg(L, WARNING_MSG, MsgFormat(@"options.extraParameters (table) expected, got: %s. Ignored", luaL_typename(L, -1)));
+          }
         }
         else {
           logMsg(L, ERROR_MSG, MsgFormat(@"Invalid option '%s'", key));
@@ -661,19 +771,21 @@ ApplovinLibrary::load(lua_State *L)
 
   
   if (rewarded) {
-    MARewardedAd *rewardedAd = applovinObjects[USER_REWARDEDVIDEO_INSTANCE_KEY];
-    
-    // initialize rewarded object
+    // one shared instance per rewarded ad unit, created on its first load
+    MARewardedAd *rewardedAd = rewardedAds[unitId];
     if (rewardedAd == nil) {
-        rewardedAd =[MARewardedAd sharedWithAdUnitIdentifier: unitId];
+      rewardedAd = [MARewardedAd sharedWithAdUnitIdentifier: unitId];
       rewardedAd.delegate = applovinRewardedDelegate;
       rewardedAd.revenueDelegate = applovinRewardedDelegate;
-      applovinObjects[USER_REWARDEDVIDEO_INSTANCE_KEY] = rewardedAd;
+      rewardedAds[unitId] = rewardedAd;
     }
-    
+    for (NSString *extraKey in adExtraParameters) {
+      [rewardedAd setExtraParameterForKey:extraKey value:adExtraParameters[extraKey]];
+    }
+
     // save extra ad status information not available in ad object
     CoronaApplovinAdStatus *adStatus = [[CoronaApplovinAdStatus alloc] initWithCoronaKey:useCoronaKey];
-    applovinObjects[@(TYPE_REWARDEDVIDEO)] = adStatus;
+    fullscreenStatus[unitId] = adStatus;
     [rewardedAd loadAd];
   }
   else { // interstitial or banner ad
@@ -741,6 +853,9 @@ ApplovinLibrary::load(lua_State *L)
       bannerAd.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
       bannerAd.delegate = applovinBannerDelegate;
       bannerAd.revenueDelegate = applovinBannerDelegate;
+      for (NSString *extraKey in adExtraParameters) {
+        [bannerAd setExtraParameterForKey:extraKey value:adExtraParameters[extraKey]];
+      }
 
       [containerView addSubview:bannerAd];
       [library.coronaViewController.view addSubview:containerView];
@@ -755,14 +870,19 @@ ApplovinLibrary::load(lua_State *L)
       [bannerAd loadAd];
     }
     else { // interstitial
-        MAInterstitialAd *interstitialAd = [[MAInterstitialAd alloc] initWithAdUnitIdentifier:unitId ];
-        interstitialAd.delegate = applovinInterstitialDelegate;
-        interstitialAd.revenueDelegate = applovinInterstitialDelegate;
-        applovinObjects[USER_INTERSTITIAL_INSTANCE_KEY] = interstitialAd;
-      
+      // a fresh instance on every load, as before, kept per ad unit. The replaced instance keeps
+      // its delegate, so an ad of it that is still on screen still reports hidden
+      MAInterstitialAd *interstitialAd = [[MAInterstitialAd alloc] initWithAdUnitIdentifier:unitId ];
+      interstitialAd.delegate = applovinInterstitialDelegate;
+      interstitialAd.revenueDelegate = applovinInterstitialDelegate;
+      for (NSString *extraKey in adExtraParameters) {
+        [interstitialAd setExtraParameterForKey:extraKey value:adExtraParameters[extraKey]];
+      }
+      interstitialAds[unitId] = interstitialAd;
+
       // save extra ad status information not available in ad object
       CoronaApplovinAdStatus *adStatus = [[CoronaApplovinAdStatus alloc] initWithCoronaKey:useCoronaKey];
-      applovinObjects[@(TYPE_INTERSTITIAL)] = adStatus;
+      fullscreenStatus[unitId] = adStatus;
       [interstitialAd loadAd];
     }
   }
@@ -782,24 +902,43 @@ ApplovinLibrary::isLoaded(lua_State *L)
   
   Self& library = *context;
   
-  library.functionSignature = @"applovin.isLoaded( adType )";
-  
+  library.functionSignature = @"applovin.isLoaded( adType [, options] )";
+
   if (! isSDKInitialized(L)) {
     return 0;
   }
-  
+
   // check number of arguments
   // for backwards compatibility we need to accept 0 args
   int nargs = lua_gettop(L);
-  if (nargs > 1) {
-    logMsg(L, ERROR_MSG, MsgFormat(@"Expected 1 argument, got %d", nargs));
+  if (nargs > 2) {
+    logMsg(L, ERROR_MSG, MsgFormat(@"Expected 1 or 2 arguments, got %d", nargs));
     return 0;
   }
-  
+
   bool rewarded = false;
   bool legacyAPI = true;
   const char *adType = NULL;
     bool isAdLoaded = false;
+  NSString *adUnitId = nil; // interstitial/rewarded: ask about this unit only (default: any loaded unit)
+
+  // check options: { adUnitId = "..." }
+  if (! lua_isnoneornil(L, 2)) {
+    if (lua_type(L, 2) != LUA_TTABLE) {
+      logMsg(L, ERROR_MSG, MsgFormat(@"options (table) expected, got %s", luaL_typename(L, 2)));
+      return 0;
+    }
+    lua_getfield(L, 2, "adUnitId");
+    if (lua_type(L, -1) == LUA_TSTRING) {
+      adUnitId = @(lua_tostring(L, -1));
+    }
+    else if (! lua_isnil(L, -1)) {
+      logMsg(L, ERROR_MSG, MsgFormat(@"options.adUnitId (string) expected, got: %s", luaL_typename(L, -1)));
+      lua_pop(L, 1);
+      return 0;
+    }
+    lua_pop(L, 1);
+  }
   // check options
   if (! lua_isnoneornil(L, 1)) {
     if (lua_type(L, 1) == LUA_TBOOLEAN) {
@@ -822,18 +961,8 @@ ApplovinLibrary::isLoaded(lua_State *L)
       return 0;
     }
     
-    if (UTF8IsEqual(adType, TYPE_REWARDEDVIDEO)) {
-        MARewardedAd* rewardVideo = applovinObjects[USER_REWARDEDVIDEO_INSTANCE_KEY];
-        if(rewardVideo){
-            isAdLoaded = [rewardVideo isReady];
-        }
-        
-    }
-    else if(UTF8IsEqual(adType, TYPE_INTERSTITIAL)) {
-        MAInterstitialAd * interstital = applovinObjects[USER_INTERSTITIAL_INSTANCE_KEY];
-        if(interstital){
-            isAdLoaded = [interstital isReady];
-        }
+    if (UTF8IsEqual(adType, TYPE_REWARDEDVIDEO) || UTF8IsEqual(adType, TYPE_INTERSTITIAL)) {
+        isAdLoaded = (loadedUnitFor(adType, adUnitId) != nil);
     } else if(UTF8IsEqual(adType, TYPE_BANNER)) {
         CoronaApplovinAdStatus *bannerStatus = applovinObjects[@(TYPE_BANNER)];
         if (bannerStatus) {
@@ -954,6 +1083,7 @@ ApplovinLibrary::show(lua_State *L)
   const char *yAlign = NULL;
   double yOffset = 0;
   bool useSafeArea = true;
+  NSString *adUnitId = nil; // interstitial/rewarded: which loaded unit to show (default: see loadedUnitFor)
   
   // check ad type
   if (! lua_isnoneornil(L, 1)) {
@@ -1014,6 +1144,15 @@ ApplovinLibrary::show(lua_State *L)
             return 0;
           }
         }
+        else if (UTF8IsEqual(key, "adUnitId")) {
+          if (lua_type(L, -1) == LUA_TSTRING) {
+            adUnitId = @(lua_tostring(L, -1));
+          }
+          else {
+            logMsg(L, ERROR_MSG, MsgFormat(@"options.adUnitId (string) expected, got: %s", luaL_typename(L, -1)));
+            return 0;
+          }
+        }
         else {
           logMsg(L, ERROR_MSG, MsgFormat(@"Invalid option '%s'", key));
           return 0;
@@ -1049,13 +1188,13 @@ ApplovinLibrary::show(lua_State *L)
   }
   
   if (rewarded) {
-    CoronaApplovinAdStatus *adStatus = applovinObjects[@(TYPE_REWARDEDVIDEO)];
-    if ((adStatus == nil) || (adStatus.ad == nil) || ! adStatus.isLoaded) {
-      logMsg(L, ERROR_MSG, @"Rewarded video not loaded");
+    NSString *unitId = loadedUnitFor(TYPE_REWARDEDVIDEO, adUnitId);
+    if (unitId == nil) {
+      logMsg(L, ERROR_MSG, (adUnitId != nil) ? MsgFormat(@"Rewarded video not loaded (%@)", adUnitId) : @"Rewarded video not loaded");
       return 0;
     }
-    
-      MARewardedAd *rewardedAd = applovinObjects[USER_REWARDEDVIDEO_INSTANCE_KEY];
+
+      MARewardedAd *rewardedAd = fullscreenAdFor(TYPE_REWARDEDVIDEO, unitId);
       rewardedAd.delegate =applovinRewardedDelegate;
       if(placement){
           [rewardedAd showAdForPlacement:[NSString stringWithUTF8String:placement]];
@@ -1172,13 +1311,13 @@ ApplovinLibrary::show(lua_State *L)
         [applovinBannerDelegate dispatchLuaEvent:coronaEvent];
     }
     else { // interstitial
-      CoronaApplovinAdStatus *adStatus = applovinObjects[@(TYPE_INTERSTITIAL)];
-      if ((adStatus == nil) || (adStatus.ad == nil) || ! adStatus.isLoaded) {
-        logMsg(L, ERROR_MSG, @"Interstitial not loaded");
+      NSString *unitId = loadedUnitFor(TYPE_INTERSTITIAL, adUnitId);
+      if (unitId == nil) {
+        logMsg(L, ERROR_MSG, (adUnitId != nil) ? MsgFormat(@"Interstitial not loaded (%@)", adUnitId) : @"Interstitial not loaded");
         return 0;
       }
-      
-        MAInterstitialAd *interstitialAd = applovinObjects[USER_INTERSTITIAL_INSTANCE_KEY];
+
+        MAInterstitialAd *interstitialAd = fullscreenAdFor(TYPE_INTERSTITIAL, unitId);
       
       if (placement != NULL) {
           
@@ -1460,29 +1599,49 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
   }];
 }
 
+// dispatch a Lua event, adding the ad unit ID (adUnitId) on interstitial and rewarded events.
+// Banner events are sent unchanged
+- (void)dispatchLuaEvent:(NSDictionary *)dict adUnitId:(NSString *)adUnitId
+{
+  if (adUnitId == nil || [self.adType isEqualToString:@(TYPE_BANNER)]) {
+    [self dispatchLuaEvent:dict];
+    return;
+  }
+
+  NSMutableDictionary *withUnit = [dict mutableCopy];
+  withUnit[@(EVENT_AD_UNIT_ID_KEY)] = adUnitId;
+  [self dispatchLuaEvent:withUnit];
+}
+
 
 
 #pragma mark - MAAdDelegate Protocol
 
 - (void)didLoadAd:(MAAd *)ad {
-    CoronaApplovinAdStatus *adStatus = applovinObjects[self.adType];
+    // banner status is per format; interstitial and rewarded status is per ad unit
+    BOOL isBanner = [self.adType isEqualToString:@(TYPE_BANNER)];
+    CoronaApplovinAdStatus *adStatus = isBanner ? applovinObjects[self.adType] : fullscreenStatus[ad.adUnitIdentifier];
     [adStatus setAd:ad];
     [adStatus setIsLoaded:YES];
-    
+    if (! isBanner && ad.adUnitIdentifier != nil) {
+        lastLoadedUnit[self.adType] = ad.adUnitIdentifier;
+    }
+
     // send Corona Lua event
     NSDictionary *coronaEvent = @{
       @(CoronaEventPhaseKey()): PHASE_LOADED,
       @(CoronaEventTypeKey()): self.adType
     };
-    [self dispatchLuaEvent:coronaEvent];
-    
+    [self dispatchLuaEvent:coronaEvent adUnitId:ad.adUnitIdentifier];
+
     // increment saved ad count
     NSUserDefaults *sharedPref = [NSUserDefaults standardUserDefaults];
     long currentAdCount = [sharedPref integerForKey:self.adType];
     [sharedPref setInteger:++currentAdCount forKey:self.adType];
-    retryAttempt = 0;
 }
 
+// games.flick: no reload here. The stock plugin reloaded the rewarded instance after any format's
+// failed load (2^n s backoff); the app now owns every retry and the tiered waterfall's hops
 - (void)didFailToLoadAdForAdUnitIdentifier:(NSString *)adUnitIdentifier withError:(MAError *)error {
     // send Corona Lua event
     NSDictionary *coronaEvent = @{
@@ -1491,13 +1650,7 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
       @(CoronaEventTypeKey()): self.adType,
       @(CoronaEventResponseKey()): error.message
     };
-    [self dispatchLuaEvent:coronaEvent];
-    retryAttempt++;
-    NSInteger delaySec = pow(2, MIN(6, retryAttempt));
-    
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delaySec * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        [applovinObjects[USER_REWARDEDVIDEO_INSTANCE_KEY] loadAd];
-    });
+    [self dispatchLuaEvent:coronaEvent adUnitId:adUnitIdentifier];
 }
 
 - (void)didClickAd:(MAAd *)ad {
@@ -1506,9 +1659,11 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
       @(CoronaEventPhaseKey()): PHASE_CLICKED,
       @(CoronaEventTypeKey()): self.adType
     };
-    [self dispatchLuaEvent:coronaEvent];
+    [self dispatchLuaEvent:coronaEvent adUnitId:ad.adUnitIdentifier];
 }
 
+// games.flick: no reload here either (the stock plugin reloaded both formats); the app reloads
+// after the failed event
 - (void)didFailToDisplayAd:(MAAd *)ad withError:(MAError *)error {
     // send Corona Lua event
     NSDictionary *coronaEvent = @{
@@ -1517,17 +1672,7 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
       @(CoronaEventTypeKey()): self.adType,
       @(CoronaEventResponseKey()): error.message
     };
-    [self dispatchLuaEvent:coronaEvent];
-    // Rewarded ad failed to display. We recommend loading the next ad
-    if ([ad format] == MAAdFormat.rewarded) {
-        [applovinObjects[USER_REWARDEDVIDEO_INSTANCE_KEY] loadAd];
-    }
-    else if ([ad format] == MAAdFormat.interstitial) {
-        // Interstitial ad failed to display. We recommend loading the next ad
-        [applovinObjects[USER_INTERSTITIAL_INSTANCE_KEY] loadAd];
-    }
-
-    
+    [self dispatchLuaEvent:coronaEvent adUnitId:ad.adUnitIdentifier];
 }
 
 
@@ -1560,8 +1705,8 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
       @(EVENT_REVENUE_AD_COUNTRY_CODE_KEY): countryCode,
       @(EVENT_REVENUE_AD_REV_PRECISION_KEY): revenuePrecision
     };
-        
-    [self dispatchLuaEvent:coronaEvent];
+
+    [self dispatchLuaEvent:coronaEvent adUnitId:adUnitId];
     
                 
 }
@@ -1604,10 +1749,12 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
       @(CoronaEventPhaseKey()): PHASE_DISPLAYED,
       @(CoronaEventTypeKey()): self.adType
     };
-    [self dispatchLuaEvent:coronaEvent];
+    [self dispatchLuaEvent:coronaEvent adUnitId:ad.adUnitIdentifier];
 }
 
 
+// games.flick: no rewarded reload here; the app already reloads after hidden (the stock
+// plugin's reload made that a double load)
 - (void)didHideAd:(MAAd *)ad
 {
     if (ad.format != MAAdFormat.mrec) {
@@ -1616,13 +1763,8 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
           @(CoronaEventPhaseKey()): PHASE_HIDDEN,
           @(CoronaEventTypeKey()): self.adType
         };
-        [self dispatchLuaEvent:coronaEvent];
+        [self dispatchLuaEvent:coronaEvent adUnitId:ad.adUnitIdentifier];
     }
-    if ([ad format] == MAAdFormat.rewarded) {
-        [applovinObjects[USER_REWARDEDVIDEO_INSTANCE_KEY] loadAd];
-    }
-    
-    
 }
 
 #pragma mark - MARewardedAdDelegate Protocol
@@ -1633,7 +1775,7 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
       @(CoronaEventPhaseKey()): PHASE_PLAYBACK_BEGAN,
       @(CoronaEventTypeKey()): self.adType
     };
-    [self dispatchLuaEvent:coronaEvent];
+    [self dispatchLuaEvent:coronaEvent adUnitId:ad.adUnitIdentifier];
 }
 
 - (void)didCompleteRewardedVideoForAd:(MAAd *)ad {
@@ -1648,7 +1790,7 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
       @(CoronaEventTypeKey()): self.adType,
       @(CORONA_EVENT_DATA_KEY): data
     };
-    [self dispatchLuaEvent:coronaEvent];
+    [self dispatchLuaEvent:coronaEvent adUnitId:ad.adUnitIdentifier];
 }
 
 - (void)didRewardUserForAd:(MAAd *)ad withReward:(MAReward *)reward
@@ -1664,7 +1806,7 @@ ApplovinLibrary::setCreativeDebuggerEnabled(lua_State *L)
       @(CoronaEventTypeKey()): self.adType,
       @(CORONA_EVENT_DATA_KEY): data
     };
-    [self dispatchLuaEvent:coronaEvent];
+    [self dispatchLuaEvent:coronaEvent adUnitId:ad.adUnitIdentifier];
 }
 
 

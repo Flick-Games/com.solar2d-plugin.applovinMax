@@ -1,3 +1,4 @@
 plugins/*.tgz
 .DS_STORE
 .gradle
+src/ios/build/
